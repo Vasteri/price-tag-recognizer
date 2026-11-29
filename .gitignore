@@ -7,3 +7,6 @@ models/*
 .ruff_cache
 
 recognizer/exp_data
+
+/qr_grid_experiment.py
+/__marimo__/
