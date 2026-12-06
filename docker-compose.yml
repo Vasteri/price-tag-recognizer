@@ -307,7 +307,7 @@ networks:
 
   # backend / worker / redis / llama / Flower / Prometheus(Для сбора метрик).
   app:
-    internal: true
+  #  internal: true
 
   # Prometheus / Loki / Grafana / Promtail.
   monitoring:
