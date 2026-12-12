@@ -7,6 +7,10 @@ on:
     branches: [main, develop]
   workflow_dispatch:
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   REGISTRY: ghcr.io
   IMAGE_NAMESPACE: ${{ github.repository }}   # Vasteri/price-tag-recognizer
@@ -90,11 +94,12 @@ jobs:
         with:
           context: ${{ matrix.context }}
           push: ${{ github.event_name != 'pull_request' }} # PR — проверка, ветки — публикация
-          load: true # нужно для Trivy-скана ниже
+          load: true # нужно для Trivy-скана ниже (локальное использование образа)
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=${{ matrix.service }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.service }}
+          # На PR только читаем кеш; пишем его лишь при push в основную ветку.
+          cache-to: ${{ github.event_name != 'pull_request' && format('type=gha,mode=min,scope={0}', matrix.service) || '' }}
 
       - name: Trivy scan
         uses: aquasecurity/trivy-action@v0.36.0
