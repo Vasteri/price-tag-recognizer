@@ -63,6 +63,32 @@ services:
     networks:
       - app
 
+  ocr-svc:
+    build:
+      context: ./ocr-service
+      dockerfile: Dockerfile
+    image: vasteri/price-tag-recognizer/ocr-svc:${OCR_TAG:-local}
+    restart: unless-stopped
+    environment:
+      TZ: ${TZ}
+      ENABLE_OCR: ${ENABLE_OCR:-false}
+      OCR_ALLOWED_ROOT: /shared
+      OCR_MAX_BATCH_SIZE: ${OCR_MAX_BATCH_SIZE:-16}
+    volumes:
+      - shared_volume:/shared:ro
+    logging: *default-logging
+    <<: *default-hardening
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 120s
+    networks:
+      - app
+    profiles:
+      - ocr
+
   backend:
     build:
       context: ./backend
@@ -96,7 +122,10 @@ services:
       <<: *app-env
       LLM_BASE_URL: ${LLM_BASE_URL}
       LLM_MODEL: ${LLM_MODEL}
-      ENABLE_OCR: ${ENABLE_OCR}
+      ENABLE_OCR: ${ENABLE_OCR:-false}
+      OCR_URL: ${OCR_URL:-http://ocr-svc:8000}
+      OCR_TIMEOUT: ${OCR_TIMEOUT:-120}
+      OCR_RETRIES: ${OCR_RETRIES:-1}
       YOLO_MODEL: ${YOLO_MODEL}
       QR_MODEL: ${QR_MODEL}
       QR_CONFIDENCE: ${QR_CONFIDENCE}
@@ -117,6 +146,9 @@ services:
         condition: service_healthy
       llama-cpp-server:
         condition: service_healthy
+      ocr-svc:
+        condition: service_healthy
+        required: false
     networks:
       - app
     deploy:
@@ -305,9 +337,9 @@ networks:
   proxy:
     internal: true
 
-  # backend / worker / redis / llama / Flower / Prometheus(Для сбора метрик).
+  # backend / worker / ocr-svc / redis / llama / Flower / Prometheus(Для сбора метрик).
   app:
-  #  internal: true
+   internal: true
 
   # Prometheus / Loki / Grafana / Promtail.
   monitoring:
