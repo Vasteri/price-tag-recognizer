@@ -1,0 +1,5 @@
+fastapi
+uvicorn
+paddleocr==3.8.0
+numpy
+pillow

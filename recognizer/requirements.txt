@@ -1,6 +1,6 @@
 openai
 celery
-dotenv
+python-dotenv
 redis
 lap
-paddleocr
+httpx

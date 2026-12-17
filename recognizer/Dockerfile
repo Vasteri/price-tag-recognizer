@@ -4,7 +4,6 @@ WORKDIR /app
 ENV PYTHONPATH=/app
 
 COPY requirements.txt .
-RUN pip install --no-cache-dir paddlepaddle -i https://www.paddlepaddle.org.cn/packages/stable/cpu/
 RUN pip install --no-cache-dir -r requirements.txt
 
 # В образе ultralytics уже есть пользователь с uid 1000

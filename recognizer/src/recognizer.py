@@ -10,16 +10,13 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-import numpy as np
 from openai import APIError, OpenAI
 from PIL import Image, ImageOps
 
 from .config import ENABLE_OCR, LLM_BASE_URL, LLM_MODEL
+from .ocr_client import OCRClient
 
 logger = logging.getLogger(__name__)
-
-if ENABLE_OCR == "true":
-    from .ocr import OCRService
 
 # LLM_BASE_URL = "http://host.docker.internal:12434/v1"
 # LLM_MODEL = "ai/qwen3-vl:2B-UD-Q4_K_XL"  # уточни через `docker model list`
@@ -109,13 +106,10 @@ def _sample_crops(track_dir: Path, n: int) -> list[Path]:
     return images[:n]
 
 
-def batch_ocr(ocr_service, crop_paths: list[Path]) -> list:
-    images = []
-    for path in crop_paths:
-        with Image.open(path) as image:
-            images.append(np.array(image))
-    results = ocr_service.predict(images)
-    return [r.texts if r.texts else None for r in results]
+def batch_ocr(ocr_client: OCRClient, crop_paths: list[Path]) -> list[list[str] | None]:
+    if not crop_paths:
+        return []
+    return ocr_client.predict_paths([str(path) for path in crop_paths])
 
 
 def concurrent_recognize(client: OpenAI, crop_paths: list[Path],
@@ -133,7 +127,8 @@ def concurrent_recognize(client: OpenAI, crop_paths: list[Path],
 
 
 def _process_one_track(track_dir: Path, client: OpenAI,
-                       ocr_service, ocr_lock, crops_per_track: int = 5) -> dict | None:
+                       ocr_client: OCRClient | None, ocr_lock,
+                       crops_per_track: int = 5) -> dict | None:
     crops = _sample_crops(track_dir, crops_per_track)
     track_id = int(track_dir.name.split("_")[1])
 
@@ -142,9 +137,9 @@ def _process_one_track(track_dir: Path, client: OpenAI,
         return {"track_id": track_id, "predictions": []}
 
     ocr_hints = [None] * len(crops)
-    if ocr_service:
+    if ocr_client:
         with ocr_lock:
-            ocr_hints = batch_ocr(ocr_service, crops)
+            ocr_hints = batch_ocr(ocr_client, crops)
 
     predictions_data = concurrent_recognize(client, crops, ocr_hints)
     predictions = [
@@ -171,10 +166,11 @@ def recognize_image(image_path: Path) -> dict:
         image = ImageOps.exif_transpose(source).convert("RGB")
 
     ocr_hint = None
-    if ENABLE_OCR == "true":
-        results = OCRService().predict([np.array(image)])
+    if ENABLE_OCR:
+        with OCRClient() as ocr_client:
+            results = ocr_client.predict_paths([str(image_path)])
         if results:
-            ocr_hint = results[0].texts or None
+            ocr_hint = results[0]
 
     # The VLM request expects JPEG; normalize PNG/WebP and EXIF orientation.
     with tempfile.TemporaryDirectory(prefix="price-tag-crop-") as directory:
@@ -336,30 +332,38 @@ def recognize_tracks(tracks_path: Path, crops_per_track: int = 5,
     """
     client = OpenAI(base_url=LLM_BASE_URL, api_key="none")
 
-    ocr_service = None
+    ocr_client = None
     ocr_lock = None
-    if ENABLE_OCR == "true":
-        ocr_service = OCRService()
+    if ENABLE_OCR:
+        ocr_client = OCRClient()
         ocr_lock = threading.Lock()
 
     track_dirs = sorted(tracks_path.glob("track_*"))
     total = len(track_dirs)
 
     if total == 0:
+        client.close()
+        if ocr_client:
+            ocr_client.close()
         return
 
-    n_workers = min(max_track_workers, total)
-    with ThreadPoolExecutor(max_workers=n_workers) as pool:
-        futures = {
-            pool.submit(_process_one_track, td, client,
-                        ocr_service, ocr_lock, crops_per_track): td
-            for td in track_dirs
-        }
+    try:
+        n_workers = min(max_track_workers, total)
+        with ThreadPoolExecutor(max_workers=n_workers) as pool:
+            futures = {
+                pool.submit(_process_one_track, td, client,
+                            ocr_client, ocr_lock, crops_per_track): td
+                for td in track_dirs
+            }
 
-        for idx, future in enumerate(as_completed(futures), start=1):
-            result = future.result()
-            batch = [result] if result["predictions"] else []
-            yield idx, total, batch
+            for idx, future in enumerate(as_completed(futures), start=1):
+                result = future.result()
+                batch = [result] if result["predictions"] else []
+                yield idx, total, batch
+    finally:
+        client.close()
+        if ocr_client:
+            ocr_client.close()
 
 
 def _aggregate_track(predictions: list[dict], meta: list[dict]) -> dict:
