@@ -57,7 +57,7 @@ YOLOv11x Detection (Ultralytics) → bounding boxes ценников
 Crop Extraction (OpenCV, Pillow) → ROI с padding
     │
     ▼
-[Опционально] PaddleOCR → text hints для VLM
+[Опционально] OCR service (PaddleOCR) → text hints для VLM
     │
     ▼
 Qwen3-VL-2B Inference → извлечение семантических полей
@@ -102,7 +102,7 @@ cp .env.example .env
 
 ### 3. Загрузка моделей
 
-Модели Qwen3-VL-2B, mmproj-Qwen3 и yolo-price-tag-detection скачиваются автоматически:
+Модели Qwen3-VL-2B, mmproj-Qwen3 и yolo-price-tag-detection скачиваются автоматически. OCR-модели PaddleOCR предзагружаются при сборке образа `ocr-svc` и не требуют интернета при работе.
 
 **Linux / macOS:**
 ```bash
@@ -168,7 +168,7 @@ OpenCV читает видео с пропуском кадров (`frame_skippi
 Из кадра вырезаются ROI с padding, нормализуется размер и контраст (Pillow + OpenCV). Для мелких ценников применяется апскейл.
 
 **5. OCR (PaddleOCR, опционально)**
-Если включён, PaddleOCR извлекает текстовые подсказки с кропа. Они передаются в VLM как дополнительный контекст и повышают точность на сложных ценниках.
+Если включён, отдельный сервис `ocr-svc` извлекает текстовые подсказки с кропа через HTTP. Они передаются в VLM как дополнительный контекст и повышают точность на сложных ценниках.
 
 **6. Инференс VLM (Qwen3-VL-2B)**
 Кроп + OCR-подсказки отправляются в `llama-cpp-server` (`POST /v1/chat/completions`). Модель возвращает JSON со структурированными полями
@@ -208,7 +208,7 @@ OpenCV читает видео с пропуском кадров (`frame_skippi
 | Очередь | `redis` | Redis broker |
 | Извлечение кадров | `recognizer/` | Celery worker |
 | Детекция YOLO | `recognizer/` | Celery worker (GPU) |
-| OCR | `recognizer/` | Celery worker |
+| OCR | `ocr-service/` | `ocr-svc` (HTTP, CPU, опционально) |
 | VLM-инференс | `llama-cpp-server` | llama.cpp (GPU) |
 | Агрегация | `recognizer/` | Celery worker |
 | Отдача результата | `backend/` | FastAPI |
@@ -226,7 +226,8 @@ OpenCV читает видео с пропуском кадров (`frame_skippi
 | **nginx** | `nginx:1.29.5` | Reverse proxy, отдача статики frontend | — |
 | **redis** | `redis:alpine3.23` | Брокер сообщений Celery, кеш | — |
 | **backend** | `./backend/` | FastAPI, API, постановка задач в Celery | — |
-| **worker** | `./recognizer/` | Celery worker, обработка задач распознавания | — |
+| **worker** | `./recognizer/` | Celery worker: YOLO-трекинг, агрегация, вызовы VLM и OCR | — |
+| **ocr-svc** | `./ocr-service/` | HTTP-сервис PaddleOCR (CPU) | `ocr` |
 | **llama-cpp-server** | `ghcr.io/ggml-org/llama.cpp:server-cuda13` | Инференс Qwen3-VL-2B (GPU) | — |
 | **flower** | `mher/flower:2.0.1` | UI мониторинга Celery | `monitoring` |
 | **prometheus** | `prom/prometheus:v2.50.1` | Сбор метрик | `monitoring` |
@@ -237,15 +238,15 @@ OpenCV читает видео с пропуском кадров (`frame_skippi
 **Особенности сервисов:**
 
 - **nginx** проксирует трафик на `backend`, `flower` и `grafana`. Статика frontend отдаётся из `./frontend/static`.
-- **backend** и **worker** обмениваются данными через общий том `shared_volume`.
+- **backend** и **worker** обмениваются данными через общий том `shared_volume`; **ocr-svc** монтирует его только для чтения (`/shared:ro`).
 - **llama-cpp-server** использует GPU (`deploy.resources.reservations.devices`) и монтирует модели из `./models` только для чтения.
 - **worker** также запрашивает GPU-ресурсы, так как выполняет inference YOLO и VLM.
-- **healthcheck** настроен для `redis`, `backend`, `llama-cpp-server` и `nginx`.
+- **healthcheck** настроен для `redis`, `backend`, `worker`, `llama-cpp-server`, `nginx` и `ocr-svc`.
 - **Логирование** ограничено 10 МБ на файл, максимум 3 файла (json-file driver).
 
 ### Профили
 
-Сервисы мониторинга (`flower`, `prometheus`, `promtail`, `loki`, `grafana`) вынесены в профиль `monitoring`. Управление:
+Сервисы мониторинга (`flower`, `prometheus`, `promtail`, `loki`, `grafana`) вынесены в профиль `monitoring`, а OCR-сервис — в профиль `ocr`. Управление:
 
 ```bash
 # С мониторингом (по умолчанию, если в .env указан COMPOSE_PROFILES=monitoring)
@@ -262,7 +263,7 @@ docker compose --profile monitoring up -d
 
 | Том | Назначение |
 |---|---|
-| `shared_volume` | Обмен данными между `backend` и `worker` |
+| `shared_volume` | Обмен данными между `backend`, `worker` и `ocr-svc` |
 | `flower_data` | Состояние Flower |
 | `prometheus_data` | TSDB Prometheus |
 | `loki_data` | Хранилище логов Loki |
@@ -285,7 +286,8 @@ Bind mounts:
 price-tag-recognizer/
 ├── backend/                  # FastAPI + Celery producer
 ├── frontend/static/          # Статика для Nginx
-├── recognizer/               # Celery worker: YOLO, PaddleOCR, VLM
+├── recognizer/               # Celery worker: YOLO-трекинг, агрегация, вызовы VLM/OCR
+├── ocr-service/              # Опциональный HTTP-сервис PaddleOCR (CPU)
 ├── infra/                    # Конфиги инфраструктуры
 │   ├── nginx.conf
 │   ├── prometheus.yml
